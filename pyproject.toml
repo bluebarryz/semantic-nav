@@ -1,0 +1,44 @@
+[project]
+name = "semantic-nav"
+version = "0.1.0"
+description = "Open-vocabulary semantic navigation from an iPhone lidar scan"
+readme = "README.md"
+authors = [
+    { name = "Barry Zhang", email = "45883553+bluebarryz@users.noreply.github.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "anthropic>=1.11.0",
+    "foxglove-sdk>=0.28.0",
+    "mujoco>=3.14.0",
+    "numpy>=2.4.6",
+    "open-clip-torch>=3.3.0",
+    "opencv-python>=5.0.0.93",
+    "pillow>=12.3.0",
+    "scipy>=1.17.1",
+    "torch>=2.14.1",
+    "ultralytics>=8.4.171",
+]
+
+[project.scripts]
+to-mcap = "semantic_nav.to_mcap:main"
+build-map = "semantic_nav.semantic_map:main"
+query = "semantic_nav.query:main"
+agent = "semantic_nav.agent:main"
+serve = "semantic_nav.serve:main"
+
+[build-system]
+requires = ["uv_build>=0.8.6,<0.9.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]  # long strings; the formatter handles the rest
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.0",
+]
