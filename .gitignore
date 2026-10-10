@@ -3,3 +3,4 @@ __pycache__/
 data/
 *.mcap
 .DS_Store
+wiki/
