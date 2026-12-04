@@ -2,17 +2,22 @@
 
 import argparse
 import pickle
+import time
 from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+from semantic_nav import scannetpp, stray
 from semantic_nav.perception import Perception, padded_box
-from semantic_nav.stray import Frame, load_capture, read_frames
+from semantic_nav.stray import Frame
 
 VOXEL_SIZE = 0.05
+DISPLAY_VOXEL_SIZE = 0.02  # a finer cloud kept only for viewing
+DISPLAY_POOL_FRAMES = 20  # keyframes of display points gathered before merging duplicates
 IMAGE_WIDTH = 960  # segmentation and crops run at this resolution
 CROP_PADDING = 0.2  # context around a mask in the crop CLIP sees
 VIEW_PADDING = 0.5  # context around a mask in the stored view
@@ -37,17 +42,29 @@ class SemanticMap:
     colors: np.ndarray  # (M, 3) uint8 BGR
     objects: list[Object]
     trajectory: np.ndarray  # (N, 3) camera positions
+    display_points: np.ndarray  # (D, 3) centres of DISPLAY_VOXEL_SIZE voxels, for viewing only
+    display_colors: np.ndarray  # (D, 3) uint8 BGR, the mean colour seen in each
 
 
-def voxel_keys(points: np.ndarray) -> np.ndarray:
+def voxel_keys(points: np.ndarray, size: float) -> np.ndarray:
     """Pack each point's voxel coordinate into one int64."""
-    x, y, z = (np.floor(points / VOXEL_SIZE).astype(np.int64) + (1 << 20)).T
+    x, y, z = (np.floor(points / size).astype(np.int64) + (1 << 20)).T
     return x << 42 | y << 21 | z
 
 
-def voxel_centres(keys: np.ndarray) -> np.ndarray:
+def voxel_centres(keys: np.ndarray, size: float) -> np.ndarray:
     coords = np.stack([keys >> 42, keys >> 21 & 0x1FFFFF, keys & 0x1FFFFF], axis=1) - (1 << 20)
-    return (coords + 0.5) * VOXEL_SIZE
+    return (coords + 0.5) * size
+
+
+def pool_colors(
+    keys: list[np.ndarray], sums: list[np.ndarray], counts: list[np.ndarray]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Merge repeated voxel keys, adding up their colour sums and counts."""
+    unique, inverse = np.unique(np.concatenate(keys), return_inverse=True)
+    total = np.concatenate(sums)
+    merged = np.stack([np.bincount(inverse, total[:, c]) for c in range(3)], axis=1)
+    return unique, merged, np.bincount(inverse, np.concatenate(counts))
 
 
 def is_keyframe(frame: Frame, last: Frame) -> bool:
@@ -66,11 +83,19 @@ def render_view(image: np.ndarray, mask: np.ndarray) -> bytes:
     return jpeg.tobytes()
 
 
-def build(capture_dir: Path) -> SemanticMap:
+def read_capture(path: Path) -> Iterator[Frame]:
+    """Frames from a Stray Scanner capture or a ScanNet++ scene."""
+    if (path / "odometry.csv").exists():
+        return stray.read_frames(stray.load_capture(path))
+    assert (path / "iphone").is_dir(), f"{path} is neither a Stray Scanner capture nor ScanNet++"
+    return scannetpp.read_frames(path)
+
+
+def build(frames: Iterable[Frame]) -> SemanticMap:
     perception = Perception()
-    capture = load_capture(capture_dir)
 
     scene_keys, scene_colors = [], []
+    display_keys, display_sums, display_counts = [], [], []
     object_keys: list[set[int]] = []
     feature_sums: list[np.ndarray] = []
     observations: list[int] = []
@@ -78,16 +103,26 @@ def build(capture_dir: Path) -> SemanticMap:
     view_areas: list[int] = []
     owners: dict[int, list[int]] = defaultdict(list)  # voxel key -> objects containing it
 
+    trajectory = []
     last = None
-    for frame in read_frames(capture):
+    for frame in frames:
+        trajectory.append(frame.world_from_camera[:3, 3])
         if last is not None and not is_keyframe(frame, last):
             continue
         last = frame
 
         height, width = frame.depth.shape
         valid = frame.valid()
-        scene_keys.append(voxel_keys(frame.backproject(valid)))
-        scene_colors.append(cv2.resize(frame.rgb, (width, height))[valid])
+        points = frame.backproject(valid)
+        colors = cv2.resize(frame.rgb, (width, height))[valid]
+        scene_keys.append(voxel_keys(points, VOXEL_SIZE))
+        scene_colors.append(colors)
+        display_keys.append(voxel_keys(points, DISPLAY_VOXEL_SIZE))
+        display_sums.append(colors.astype(float))
+        display_counts.append(np.ones(len(colors)))
+        if len(display_keys) >= DISPLAY_POOL_FRAMES:
+            merged = pool_colors(display_keys, display_sums, display_counts)
+            display_keys, display_sums, display_counts = ([part] for part in merged)
 
         image = cv2.resize(
             frame.rgb, (IMAGE_WIDTH, IMAGE_WIDTH * frame.rgb.shape[0] // frame.rgb.shape[1])
@@ -102,7 +137,7 @@ def build(capture_dir: Path) -> SemanticMap:
                 mask.astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST
             )
             depth_mask = cv2.erode(depth_mask, np.ones((3, 3), np.uint8)).astype(bool) & valid
-            keys = set(voxel_keys(frame.backproject(depth_mask)).tolist())
+            keys = set(voxel_keys(frame.backproject(depth_mask), VOXEL_SIZE).tolist())
             if len(keys) < MIN_MASK_VOXELS:
                 continue
 
@@ -131,24 +166,33 @@ def build(capture_dir: Path) -> SemanticMap:
 
     keys, first = np.unique(np.concatenate(scene_keys), return_index=True)
     objects = [
-        Object(voxel_centres(np.array(sorted(k))), f / np.linalg.norm(f), n, view)
+        Object(voxel_centres(np.array(sorted(k)), VOXEL_SIZE), f / np.linalg.norm(f), n, view)
         for k, f, n, view in zip(object_keys, feature_sums, observations, views, strict=True)
         if n >= MIN_OBSERVATIONS
     ]
+    display, sums, counts = pool_colors(display_keys, display_sums, display_counts)
     return SemanticMap(
-        voxel_centres(keys), np.concatenate(scene_colors)[first], objects, capture.odometry[:, 1:4]
+        voxel_centres(keys, VOXEL_SIZE),
+        np.concatenate(scene_colors)[first],
+        objects,
+        np.array(trajectory),
+        voxel_centres(display, DISPLAY_VOXEL_SIZE),
+        (sums / counts[:, None]).round().astype(np.uint8),
     )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("capture_dir", type=Path, help="Stray Scanner capture folder")
+    parser.add_argument("capture_dir", type=Path, help="Stray Scanner capture or ScanNet++ scene")
     parser.add_argument("output", type=Path, help="map file to write (.pkl)")
     args = parser.parse_args()
-    semantic_map = build(args.capture_dir)
+    start = time.perf_counter()
+    semantic_map = build(read_capture(args.capture_dir))
+    seconds = time.perf_counter() - start
     args.output.write_bytes(pickle.dumps(semantic_map))
     print(
         f"{len(semantic_map.points)} voxels, {len(semantic_map.objects)} objects -> {args.output}"
+        f" in {seconds:.0f} s ({len(semantic_map.trajectory) / seconds:.1f} frames/s)"
     )
 
 

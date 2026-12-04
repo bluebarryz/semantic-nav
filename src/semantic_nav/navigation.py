@@ -22,6 +22,7 @@ NEIGHBOURS = [
 @dataclass
 class Grid:
     free: np.ndarray  # (X, Y) bool
+    obstacles: np.ndarray  # (X, Y) bool: cells with something at robot height, before clearance
     known: np.ndarray  # (X, Y) bool: floor or an obstacle was observed here
     origin: np.ndarray  # (2,) world xy of cell (0, 0)'s corner
     floor: float  # world z of the floor
@@ -63,7 +64,22 @@ def build_grid(semantic_map: SemanticMap) -> Grid:
     # the phone often passes over the edge of a counter or table.
     walked = rasterise(trajectory[:, :2])
     free = (seen_floor | walked) & ~cv2.dilate(obstacles, disc)
-    return Grid(free.astype(bool), (seen_floor | obstacles | walked).astype(bool), origin, floor)
+    known = seen_floor | obstacles | walked
+    return Grid(free.astype(bool), obstacles.astype(bool), known.astype(bool), origin, floor)
+
+
+def open_floor_near(grid: Grid, xy: np.ndarray) -> np.ndarray:
+    """World xy of the cell nearest xy in the largest connected region of free space.
+
+    The scan's starting point is often hemmed in, e.g. by whoever was holding the phone.
+    """
+    _, labels = cv2.connectedComponents(grid.free.astype(np.uint8), connectivity=8)
+    largest = np.bincount(labels[grid.free]).argmax()
+    cells = np.argwhere(labels == largest)
+    nearest = cells[
+        np.linalg.norm(cells - ((xy - grid.origin) / VOXEL_SIZE - 0.5), axis=1).argmin()
+    ]
+    return grid.position(nearest[None])[0, :2]
 
 
 def frontiers(grid: Grid) -> list[tuple[np.ndarray, float]]:

@@ -10,13 +10,16 @@ requires-python = ">=3.11"
 dependencies = [
     "anthropic>=1.11.0",
     "foxglove-sdk>=0.28.0",
+    "lz4>=4.4.5",
     "mujoco>=3.14.0",
     "numpy>=2.4.6",
     "open-clip-torch>=3.3.0",
     "opencv-python>=5.0.0.93",
     "pillow>=12.3.0",
+    "python-dotenv>=1.2.4",
     "scipy>=1.17.1",
     "torch>=2.14.1",
+    "trimesh>=5.1.1",
     "ultralytics>=8.4.171",
 ]
 
@@ -26,6 +29,8 @@ build-map = "semantic_nav.semantic_map:main"
 query = "semantic_nav.query:main"
 agent = "semantic_nav.agent:main"
 serve = "semantic_nav.serve:main"
+try-filter = "semantic_nav.try_filter:main"
+evaluate = "semantic_nav.evaluate:main"
 
 [build-system]
 requires = ["uv_build>=0.8.6,<0.9.0"]
@@ -40,5 +45,6 @@ ignore = ["E501"]  # long strings; the formatter handles the rest
 
 [dependency-groups]
 dev = [
+    "pytest>=9.1.1",
     "ruff>=0.17.0",
 ]

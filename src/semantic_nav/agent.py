@@ -10,6 +10,7 @@ import anthropic
 import foxglove
 import numpy as np
 from anthropic import beta_tool
+from dotenv import load_dotenv
 from foxglove.messages import Log, LogLevel, Timestamp
 
 from semantic_nav import viz
@@ -17,6 +18,8 @@ from semantic_nav.navigation import Grid, build_grid, frontiers, plan
 from semantic_nav.perception import Perception
 from semantic_nav.robot import Robot
 from semantic_nav.semantic_map import VOXEL_SIZE, SemanticMap
+
+load_dotenv()
 
 MODEL = "claude-opus-5-5"
 CANDIDATES = 5
@@ -228,8 +231,8 @@ def run(map_path: Path, instruction: str, output: Path) -> None:
     agent = Agent(semantic_map, grid, robot)
     with foxglove.open_mcap(output, allow_overwrite=True):
         viz.log_map(
-            semantic_map.points,
-            semantic_map.colors,
+            semantic_map.display_points,
+            semantic_map.display_colors,
             grid.position(np.argwhere(grid.free)),
             robot.time,
         )

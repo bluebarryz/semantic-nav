@@ -30,8 +30,8 @@ def run(map_path: Path, text: str, output: Path) -> None:
 
     with foxglove.open_mcap(output, allow_overwrite=True):
         viz.log_map(
-            semantic_map.points,
-            semantic_map.colors,
+            semantic_map.display_points,
+            semantic_map.display_colors,
             grid.position(np.argwhere(grid.free)),
             robot.time,
         )

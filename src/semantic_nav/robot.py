@@ -23,7 +23,8 @@ from foxglove.messages import (
 from scipy.spatial.transform import Rotation
 
 from semantic_nav import viz
-from semantic_nav.navigation import Grid
+from semantic_nav.localization import Motion
+from semantic_nav.navigation import Grid, open_floor_near
 from semantic_nav.semantic_map import SemanticMap
 from semantic_nav.world import obstacle_boxes
 
@@ -39,6 +40,13 @@ LIDAR_HEIGHT = 0.2
 
 LIDAR_RAYS = 360
 LIDAR_RANGE = 8.0
+LIDAR_ANGLES = np.linspace(0, 2 * np.pi, LIDAR_RAYS, endpoint=False)  # from the robot's +x
+
+# sensor imperfections; set all four to zero for perfect sensors
+LIDAR_NOISE = 0.02  # metres, standard deviation of each range
+LIDAR_DROPOUT = 0.05  # fraction of rays that return nothing
+ENCODER_NOISE = 0.02  # standard deviation of each wheel's reading, as a fraction of its travel
+ENCODER_BIAS = 0.015  # the left wheel reads this much further than it really went
 
 PHYSICS_STEP = 0.002  # seconds
 CONTROL_STEPS = 25  # physics steps per control tick: 20 Hz
@@ -103,7 +111,8 @@ def model_xml(
 
 class Robot:
     def __init__(self, semantic_map: SemanticMap, grid: Grid, realtime: bool) -> None:
-        """Start where the scan started, in a world built from the map's obstacle voxels.
+        """Start on open floor near where the scan started, in a world built from the map's
+        obstacle voxels.
 
         realtime paces the simulation to the wall clock for live viewing; otherwise the clock
         starts at zero and steps run as fast as they compute.
@@ -114,12 +123,16 @@ class Robot:
         self.driving = threading.Event()
         self.lock = threading.Lock()  # held by whichever thread is stepping physics
         boxes = obstacle_boxes(semantic_map.points, grid.floor)
-        xml = model_xml(*boxes, grid.floor, semantic_map.trajectory[0, :2])
+        start = open_floor_near(grid, semantic_map.trajectory[0, :2])
+        xml = model_xml(*boxes, grid.floor, start)
         self.model = mujoco.MjModel.from_xml_string(xml)
         self.data = mujoco.MjData(self.model)
         mujoco.mj_forward(self.model, self.data)
         self.base = self.model.body("base_link").id
         self.ticks = 0
+        self.rng = np.random.default_rng(0)
+        self.wheel_angles = self.read_wheel_angles()
+        self.ranges: np.ndarray | None = self.scan()  # the scan taken this tick, if there was one
 
     @property
     def time(self) -> float:
@@ -140,9 +153,9 @@ class Robot:
     def scan(self) -> np.ndarray:
         """Ranges of a horizontal 360 degree scan starting at the robot's +x; inf for no hit."""
         rotation = self.data.xmat[self.base].reshape(3, 3)
-        angles = np.linspace(0, 2 * np.pi, LIDAR_RAYS, endpoint=False)
         directions = (
-            np.stack([np.cos(angles), np.sin(angles), np.zeros(LIDAR_RAYS)], axis=1) @ rotation.T
+            np.stack([np.cos(LIDAR_ANGLES), np.sin(LIDAR_ANGLES), np.zeros(LIDAR_RAYS)], axis=1)
+            @ rotation.T
         )
         origin = self.data.xpos[self.base] + rotation @ [0, 0, LIDAR_HEIGHT]
         ranges = np.empty(LIDAR_RAYS)
@@ -160,7 +173,19 @@ class Robot:
             LIDAR_RAYS,
             LIDAR_RANGE,
         )
-        return np.where(ranges < 0, np.inf, ranges)
+        missed = (ranges < 0) | (self.rng.random(LIDAR_RAYS) < LIDAR_DROPOUT)
+        return np.where(missed, np.inf, ranges + self.rng.normal(0, LIDAR_NOISE, LIDAR_RAYS))
+
+    def read_wheel_angles(self) -> np.ndarray:
+        return np.array([self.data.joint(f"{side}_wheel").qpos[0] for side in ("left", "right")])
+
+    def odometry(self) -> Motion:
+        """What the wheel encoders say the robot did since the last call."""
+        angles = self.read_wheel_angles()
+        travel = (angles - self.wheel_angles) * WHEEL_RADIUS
+        self.wheel_angles = angles
+        left, right = travel * [1 + ENCODER_BIAS, 1] * (1 + self.rng.normal(0, ENCODER_NOISE, 2))
+        return Motion((left + right) / 2, (right - left) / TRACK)
 
     def log_state(self) -> None:
         stamp = Timestamp.from_epoch_secs(self.time)
@@ -190,7 +215,7 @@ class Robot:
                 ),
                 log_time=log_time,
             )
-        if self.ticks % LIDAR_TICKS == 0:
+        if self.ranges is not None:
             foxglove.log(
                 "/robot/scan",
                 LaserScan(
@@ -199,7 +224,7 @@ class Robot:
                     pose=viz.pose([0, 0, LIDAR_HEIGHT], viz.IDENTITY),
                     start_angle=0,
                     end_angle=2 * np.pi * (LIDAR_RAYS - 1) / LIDAR_RAYS,
-                    ranges=self.scan().tolist(),
+                    ranges=self.ranges.tolist(),
                     intensities=[],
                 ),
                 log_time=log_time,
@@ -271,6 +296,7 @@ class Robot:
         self.data.ctrl[:] = left, right
         mujoco.mj_step(self.model, self.data, CONTROL_STEPS)
         self.ticks += 1
+        self.ranges = self.scan() if self.ticks % LIDAR_TICKS == 0 else None
         self.log_state()
         if self.realtime:
             time.sleep(max(self.time - time.time(), 0))

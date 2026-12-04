@@ -77,7 +77,7 @@ def point_cloud(timestamp: float, points: np.ndarray, colors_bgr: np.ndarray) ->
 def log_map(
     points: np.ndarray, colors_bgr: np.ndarray, free_cells: np.ndarray, time: float
 ) -> None:
-    """Log the voxel map and the free cells of the occupancy grid."""
+    """Log the map's points and the free cells of the occupancy grid."""
     foxglove.log("/map/points", point_cloud(time, points, colors_bgr), log_time=int(time * 1e9))
     foxglove.log(
         "/map/free_space",

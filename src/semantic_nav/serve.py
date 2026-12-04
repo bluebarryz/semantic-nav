@@ -142,7 +142,9 @@ def run(map_path: Path, output: Path | None) -> None:
         while True:
             if subscribed.is_set():
                 subscribed.clear()
-                viz.log_map(semantic_map.points, semantic_map.colors, free_cells, robot.time)
+                viz.log_map(
+                    semantic_map.display_points, semantic_map.display_colors, free_cells, robot.time
+                )
                 robot.log_body()
             robot.idle()
     except KeyboardInterrupt:
